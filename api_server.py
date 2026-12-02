@@ -1,0 +1,354 @@
+"""FastAPI backend serving live market data, bot controls, and React dashboard assets."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import requests
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from trading_bot_v2 import (
+    CRYPTO_BY_SYMBOL,
+    CRYPTOS,
+    MAX_HOLDING_PERIOD,
+    PROFIT_THRESHOLD,
+    STOP_LOSS_THRESHOLD,
+    TRAILING_STOP_ACTIVATION,
+    TRAILING_STOP_PERCENTAGE,
+    BotConfig,
+    MovingAverageCrossoverStrategy,
+    TradingBotV2,
+    calculate_rsi,
+)
+
+logger = logging.getLogger("api_server")
+
+
+class AutoRunRequest(BaseModel):
+    interval_sec: int = Field(default=15, ge=3, le=300)
+
+
+class ProviderSwitchRequest(BaseModel):
+    provider: str = Field(pattern="^(binance|coingecko|roostoo)$")
+
+
+class BotService:
+    """Thread-safe lifecycle and state manager around TradingBotV2."""
+
+    def __init__(self, bot: TradingBotV2 | None = None):
+        self.bot = bot or TradingBotV2()
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.auto_running = False
+        self.auto_interval_sec = self.bot.config.trading_interval
+        self.last_cycle_error: str | None = None
+        self.last_cycle_at: str | None = None
+
+    def get_health(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "status": "ok",
+                "bot_version": "2.0",
+                "provider": self.bot.config.market_data_provider,
+                "last_provider_used": self.bot.market_client.last_provider_used,
+                "execution_mode": self.bot.config.execution_mode,
+                "warmed_up": self.bot.warmed_up,
+                "auto_running": self.auto_running,
+                "auto_interval_sec": self.auto_interval_sec,
+                "last_cycle_at": self.last_cycle_at,
+                "last_cycle_error": self.last_cycle_error,
+                "key_status": self.bot.config.key_status(),
+            }
+
+    def get_strategy_config(self) -> dict[str, Any]:
+        return {
+            "short_window": 5,
+            "long_window": 15,
+            "rsi_period": 14,
+            "rsi_buy_threshold": 47,
+            "rsi_sell_threshold": 53,
+            "adx_period": 7,
+            "adx_threshold": 15,
+            "profit_target_pct": round(PROFIT_THRESHOLD * 100, 2),
+            "stop_loss_pct": round(STOP_LOSS_THRESHOLD * 100, 2),
+            "trailing_stop_activation_pct": round(TRAILING_STOP_ACTIVATION * 100, 2),
+            "trailing_stop_pct": round(TRAILING_STOP_PERCENTAGE * 100, 2),
+            "max_holding_hours": round(MAX_HOLDING_PERIOD / 3600, 1),
+            "tracked_pairs": [c["symbol"] for c in CRYPTOS],
+        }
+
+    def get_market_snapshot(self, provider: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if not self.bot.warmed_up:
+                self.bot.warmup_strategies()
+
+            quotes = self.bot.market_client.get_all_tickers(
+                symbols=[c["symbol"] for c in CRYPTOS],
+                provider=provider,
+            )
+            if not quotes:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Unable to fetch market quotes: {self.bot.market_client.last_error}",
+                )
+
+            rows: list[dict[str, Any]] = []
+            for crypto in CRYPTOS:
+                sym = crypto["symbol"]
+                q = quotes.get(sym)
+                if q:
+                    self.bot.latest_prices[sym] = float(q["price"])
+                    self.bot.latest_quotes[sym] = q
+                sig = self.bot.last_signals.get(sym)
+                if sig is None and q:
+                    strat = MovingAverageCrossoverStrategy()
+                    strat.prices = list(self.bot.strategies[sym].prices)
+                    strat.highs = list(self.bot.strategies[sym].highs)
+                    strat.lows = list(self.bot.strategies[sym].lows)
+                    strat.update_price(float(q["price"]), float(q.get("high", q["price"])), float(q.get("low", q["price"])))
+                    sig = strat.evaluate()
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "name": crypto["name"],
+                        "weight": crypto["weight"],
+                        "price": q["price"] if q else self.bot.latest_prices.get(sym),
+                        "high": q["high"] if q else None,
+                        "low": q["low"] if q else None,
+                        "change_pct": q["change_pct"] if q else None,
+                        "volume": q["volume"] if q else None,
+                        "provider": q["provider"] if q else "unavailable",
+                        "timestamp": q["timestamp"] if q else None,
+                        "signal": sig or {"signal": "HOLD", "ready": False},
+                    }
+                )
+
+            return {
+                "provider_used": self.bot.market_client.last_provider_used,
+                "latency_ms": self.bot.market_client.last_latency_ms,
+                "pairs": rows,
+            }
+
+    def get_klines_with_indicators(
+        self, symbol: str, interval: str = "1m", limit: int = 40
+    ) -> dict[str, Any]:
+        if symbol not in CRYPTO_BY_SYMBOL:
+            raise HTTPException(status_code=404, detail=f"Unknown trading pair: {symbol}")
+        try:
+            candles = self.bot.market_client.get_klines(symbol, interval=interval, limit=limit)
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to load klines: {exc}") from exc
+
+        closes: list[float] = []
+        enriched: list[dict[str, Any]] = []
+        for c in candles:
+            closes.append(float(c["close"]))
+            ma5 = round(float(np.mean(closes[-5:])), 6) if len(closes) >= 5 else None
+            ma15 = round(float(np.mean(closes[-15:])), 6) if len(closes) >= 15 else None
+            rsi14 = round(calculate_rsi(closes, 14), 2) if len(closes) >= 15 else None
+            enriched.append({**c, "ma5": ma5, "ma15": ma15, "rsi14": rsi14})
+
+        return {
+            "symbol": symbol,
+            "interval": interval,
+            "candles": enriched,
+        }
+
+    def step_once(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                result = self.bot.run_once(warmup_if_needed=True, persist=True)
+                self.last_cycle_at = result["timestamp"]
+                self.last_cycle_error = None
+                return result
+            except (requests.RequestException, RuntimeError, ValueError, KeyError) as exc:
+                self.last_cycle_error = str(exc)
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    def get_portfolio(self) -> dict[str, Any]:
+        with self._lock:
+            return self.bot.get_portfolio_snapshot()
+
+    def reset_portfolio(self) -> dict[str, Any]:
+        with self._lock:
+            self.bot.reset_state()
+            return self.bot.get_portfolio_snapshot()
+
+    def set_provider(self, provider: str) -> dict[str, Any]:
+        with self._lock:
+            self.bot.config.market_data_provider = provider
+            return self.get_health()
+
+    def get_roostoo_status(self) -> dict[str, Any]:
+        client = self.bot.roostoo_client
+        result: dict[str, Any] = {
+            "base_url": client.base_url,
+            "auth_configured": client.auth_configured,
+            "exchange_running": None,
+            "total_pairs": 0,
+            "supported_bot_pairs": [],
+            "unsupported_bot_pairs": [],
+            "wallet_summary": None,
+        }
+        try:
+            info = client.get_exchange_info()
+            pairs = info.get("TradePairs", {})
+            result["exchange_running"] = bool(info.get("IsRunning"))
+            result["total_pairs"] = len(pairs)
+            for c in CRYPTOS:
+                sym = c["symbol"]
+                if pairs.get(sym, {}).get("CanTrade"):
+                    result["supported_bot_pairs"].append(sym)
+                else:
+                    result["unsupported_bot_pairs"].append(sym)
+        except (requests.RequestException, ValueError) as exc:
+            result["exchange_error"] = str(exc)
+
+        if client.auth_configured:
+            try:
+                bal = client.get_balance()
+                spot = bal.get("SpotWallet", {})
+                result["wallet_summary"] = {
+                    "success": bool(bal.get("Success")),
+                    "usd_free": float(spot.get("USD", {}).get("Free", 0.0)),
+                }
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                result["balance_error"] = str(exc)
+        return result
+
+    def _auto_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.step_once()
+            except HTTPException as exc:
+                logger.warning("Auto cycle HTTP error: %s", exc.detail)
+            except RuntimeError as exc:
+                logger.warning("Auto cycle runtime error: %s", exc)
+            if self._stop_event.wait(self.auto_interval_sec):
+                break
+
+    def start_auto(self, interval_sec: int = 15) -> dict[str, Any]:
+        with self._lock:
+            self.auto_interval_sec = interval_sec
+            if self.auto_running and self._thread and self._thread.is_alive():
+                return self.get_health()
+            self._stop_event.clear()
+            self.auto_running = True
+            self._thread = threading.Thread(target=self._auto_loop, daemon=True, name="bot-runner")
+            self._thread.start()
+            return self.get_health()
+
+    def stop_auto(self) -> dict[str, Any]:
+        with self._lock:
+            self._stop_event.set()
+            self.auto_running = False
+            thread = self._thread
+            self._thread = None
+        if thread and thread.is_alive():
+            thread.join(timeout=2.0)
+        return self.get_health()
+
+
+def create_app(service: BotService | None = None) -> FastAPI:
+    """Create and configure the FastAPI application."""
+    bot_service = service or BotService(TradingBotV2(BotConfig.from_env()))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        bot_service.stop_auto()
+
+    app = FastAPI(
+        title="Roostoo Mavericks Algorithmic Trading API",
+        version="2.0.0",
+        lifespan=lifespan,
+    )
+    app.state.service = bot_service
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return bot_service.get_health()
+
+    @app.get("/api/strategy")
+    def strategy_config() -> dict[str, Any]:
+        return bot_service.get_strategy_config()
+
+    @app.get("/api/market")
+    def market(provider: str | None = Query(default=None, pattern="^(binance|coingecko|roostoo)$")) -> dict[str, Any]:
+        return bot_service.get_market_snapshot(provider=provider)
+
+    @app.get("/api/klines/{symbol_slug}")
+    def klines(
+        symbol_slug: str,
+        interval: str = Query(default="1m", pattern="^(1m|5m|15m|1h|4h)$"),
+        limit: int = Query(default=40, ge=15, le=200),
+    ) -> dict[str, Any]:
+        symbol = symbol_slug.replace("-", "/").upper()
+        return bot_service.get_klines_with_indicators(symbol=symbol, interval=interval, limit=limit)
+
+    @app.get("/api/portfolio")
+    def portfolio() -> dict[str, Any]:
+        return bot_service.get_portfolio()
+
+    @app.post("/api/bot/step")
+    def bot_step() -> dict[str, Any]:
+        return bot_service.step_once()
+
+    @app.post("/api/bot/start")
+    def bot_start(body: AutoRunRequest | None = None) -> dict[str, Any]:
+        interval = body.interval_sec if body else bot_service.bot.config.trading_interval
+        return bot_service.start_auto(interval_sec=interval)
+
+    @app.post("/api/bot/stop")
+    def bot_stop() -> dict[str, Any]:
+        return bot_service.stop_auto()
+
+    @app.post("/api/bot/reset")
+    def bot_reset() -> dict[str, Any]:
+        return bot_service.reset_portfolio()
+
+    @app.post("/api/provider")
+    def switch_provider(body: ProviderSwitchRequest) -> dict[str, Any]:
+        return bot_service.set_provider(body.provider)
+
+    @app.get("/api/roostoo/status")
+    def roostoo_status() -> dict[str, Any]:
+        return bot_service.get_roostoo_status()
+
+    dist_dir = Path(__file__).parent / "frontend" / "dist"
+    if dist_dir.exists() and (dist_dir / "index.html").exists():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            candidate = dist_dir / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(dist_dir / "index.html"))
+
+    return app
+
+
+app = create_app()

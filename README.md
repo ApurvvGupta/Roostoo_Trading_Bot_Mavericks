@@ -51,9 +51,39 @@ During the competition, we observed our bot's performance and to enhace the bot'
 
 ## 📁 File Structure
 ```Roostoo_Trading_Bot_Mavericks
-├── trading_bot.py            # Main execution script
+├── Trading_bot.py            # Original hackathon submission (preserved untouched)
+├── trading_bot_v2.py         # Updated bot: bug fixes, .env config, Binance/CoinGecko live feeds, OHLCV warmup
+├── api_server.py             # FastAPI backend API & static React SPA host
+├── frontend/                 # React + Vite interactive trading terminal dashboard
+├── tests/                    # Automated pytest unit & API tests
+├── .env.example              # Optional API keys & execution mode configuration
+├── requirements.txt          # Python dependencies
 ├── README.md                 # Project documentation
 ```
+
+---
+
+## ⚡ Running v2 Bot & React Dashboard Locally
+
+1. **Configure optional environment variables** (public Binance & CoinGecko feeds work without keys):
+   ```bash
+   cp .env.example .env
+   ```
+2. **Start the FastAPI backend** (serves API + built React app if `frontend/dist` exists):
+   ```bash
+   uvicorn api_server:app --reload --port 8000
+   ```
+3. **Run the React frontend in dev mode** (or `npm run build` to serve via FastAPI):
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+4. **Run a single live market cycle or automated tests**:
+   ```bash
+   python trading_bot_v2.py --once
+   pytest -v
+   ```
 
 ---
 
