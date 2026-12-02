@@ -611,11 +611,17 @@ class MovingAverageCrossoverStrategy:
         long_window: int = 15,
         rsi_period: int = 14,
         adx_period: int = 7,
+        rsi_buy: float = 47.0,
+        rsi_sell: float = 53.0,
+        adx_threshold: float = 15.0,
     ):
         self.short_window = short_window
         self.long_window = long_window
         self.rsi_period = rsi_period
         self.adx_period = adx_period
+        self.rsi_buy = rsi_buy
+        self.rsi_sell = rsi_sell
+        self.adx_threshold = adx_threshold
         self.max_len = max(self.long_window, self.rsi_period + 1, self.adx_period * 2 + 1, 30)
         self.prices: list[float] = []
         self.highs: list[float] = []
@@ -659,9 +665,9 @@ class MovingAverageCrossoverStrategy:
         rsi = calculate_rsi(self.prices, self.rsi_period)
         adx = calculate_adx(self.highs, self.lows, self.prices, self.adx_period)
 
-        if short_ma > long_ma and rsi > 47 and adx > 15:
+        if short_ma > long_ma and rsi > self.rsi_buy and adx > self.adx_threshold:
             signal = "BUY"
-        elif short_ma < long_ma and rsi < 53 and adx > 15:
+        elif short_ma < long_ma and rsi < self.rsi_sell and adx > self.adx_threshold:
             signal = "SELL"
         else:
             signal = "HOLD"

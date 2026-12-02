@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart2,
   Briefcase,
+  FlaskConical,
   LayoutDashboard,
   Link2,
   SlidersHorizontal,
@@ -23,6 +24,7 @@ const NAV_GROUPS = [
     items: [
       { id: "executions", label: "Positions & Executions", icon: Briefcase },
       { id: "strategy", label: "Strategy & Risk", icon: SlidersHorizontal },
+      { id: "backtest", label: "Backtesting Lab", icon: FlaskConical },
     ],
   },
   {

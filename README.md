@@ -53,9 +53,11 @@ During the competition, we observed our bot's performance and to enhace the bot'
 ```Roostoo_Trading_Bot_Mavericks
 ├── Trading_bot.py            # Original hackathon submission (preserved untouched)
 ├── trading_bot_v2.py         # Updated bot: bug fixes, .env config, Binance/CoinGecko live feeds, OHLCV warmup
+├── strategies.py             # Pluggable strategy registry (MA+RSI+ADX, Scalper, Mean Reversion, EMA+ATR)
+├── backtest.py               # Historical OHLCV backtester & walk-forward train/test optimizer
 ├── api_server.py             # FastAPI backend API & static React SPA host
-├── frontend/                 # React + Vite interactive trading terminal dashboard
-├── tests/                    # Automated pytest unit & API tests
+├── frontend/                 # React + Vite enterprise dashboard & Backtesting Lab
+├── tests/                    # Automated pytest unit, backtest & API tests
 ├── .env.example              # Optional API keys & execution mode configuration
 ├── requirements.txt          # Python dependencies
 ├── README.md                 # Project documentation
@@ -79,9 +81,10 @@ During the competition, we observed our bot's performance and to enhace the bot'
    npm install
    npm run dev
    ```
-4. **Run a single live market cycle or automated tests**:
+4. **Run a single live market cycle, walk-forward backtest, or automated tests**:
    ```bash
    python trading_bot_v2.py --once
+   python backtest.py --symbol BTC/USD --strategy ma_rsi_adx --interval 5m --limit 300 --optimize
    pytest -v
    ```
 

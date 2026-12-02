@@ -2,13 +2,21 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Menu } from "lucide-react";
 import { api } from "./api";
 import { Sidebar } from "./components/Sidebar";
+import { BacktestPage } from "./pages/BacktestPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { ExecutionsPage } from "./pages/ExecutionsPage";
 import { MarketsPage } from "./pages/MarketsPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { StrategyPage } from "./pages/StrategyPage";
 
-const VALID_PAGES = new Set(["overview", "markets", "executions", "strategy", "connections"]);
+const VALID_PAGES = new Set([
+  "overview",
+  "markets",
+  "executions",
+  "strategy",
+  "backtest",
+  "connections",
+]);
 
 function getPageFromHash() {
   const hash = window.location.hash.replace("#", "").toLowerCase();
@@ -21,6 +29,7 @@ export default function App() {
 
   const [health, setHealth] = useState(null);
   const [strategy, setStrategy] = useState(null);
+  const [strategiesCatalog, setStrategiesCatalog] = useState(null);
   const [market, setMarket] = useState(null);
   const [portfolio, setPortfolio] = useState(null);
   const [roostoo, setRoostoo] = useState(null);
@@ -47,16 +56,18 @@ export default function App() {
 
   const loadSnapshot = useCallback(async (providerOverride) => {
     try {
-      const [h, m, p, s] = await Promise.all([
+      const [h, m, p, s, cat] = await Promise.all([
         api.getHealth(),
         api.getMarket(providerOverride),
         api.getPortfolio(),
         api.getStrategy(),
+        api.getStrategies(),
       ]);
       setHealth(h);
       setMarket(m);
       setPortfolio(p);
       setStrategy(s);
+      setStrategiesCatalog(cat);
       setError(null);
     } catch (err) {
       setError(err.message || "Failed to connect to trading API");
@@ -123,6 +134,10 @@ export default function App() {
   const handleSelectPairAndNavigate = (symbol) => {
     setSelectedPair(symbol);
     navigate("markets");
+  };
+
+  const handleSelectStrategy = async (strategyId, params = {}) => {
+    await runAction("strategy", () => api.selectStrategy(strategyId, params));
   };
 
   return (
@@ -202,7 +217,21 @@ export default function App() {
           )}
 
           {activePage === "strategy" && (
-            <StrategyPage strategy={strategy} market={market} />
+            <StrategyPage
+              strategy={strategy}
+              strategiesCatalog={strategiesCatalog}
+              market={market}
+              onSelectStrategy={handleSelectStrategy}
+              onNavigate={navigate}
+            />
+          )}
+
+          {activePage === "backtest" && (
+            <BacktestPage
+              strategiesCatalog={strategiesCatalog}
+              activeStrategyId={strategiesCatalog?.active_strategy_id || strategy?.active_strategy_id}
+              onApplyStrategy={handleSelectStrategy}
+            />
           )}
 
           {activePage === "connections" && (

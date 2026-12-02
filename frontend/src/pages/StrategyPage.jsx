@@ -1,15 +1,79 @@
 import React from "react";
 import { Card, PageHeader, SignalStatus, StatusText, formatPrice } from "../components/ui";
 
-export function StrategyPage({ strategy, market }) {
+export function StrategyPage({ strategy, strategiesCatalog, market, onSelectStrategy, onNavigate }) {
   const pairs = market?.pairs || [];
+  const strategies = strategiesCatalog?.strategies || [];
+  const activeId = strategiesCatalog?.active_strategy_id || strategy?.active_strategy_id || "ma_rsi_adx";
 
   return (
     <>
       <PageHeader
         title="Strategy & Risk"
-        description="Algorithmic signal thresholds, automated exit guardrails, and per-pair indicator buffer readiness."
+        description="Algorithmic signal thresholds, automated exit guardrails, and active strategy selection."
+        actions={
+          onNavigate && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onNavigate("backtest")}
+            >
+              Open Backtesting Lab &rarr;
+            </button>
+          )
+        }
       />
+
+      {strategies.length > 0 && (
+        <Card
+          title="Available Strategy Engines"
+          subtitle="Select which strategy drives live/paper signal evaluation across all 8 pairs"
+        >
+          <div className="table-wrap">
+            <table className="enterprise-table">
+              <thead>
+                <tr>
+                  <th>Strategy</th>
+                  <th>Category</th>
+                  <th>Logic Summary</th>
+                  <th>Status</th>
+                  <th className="align-right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {strategies.map((s) => {
+                  const isActive = s.id === activeId;
+                  return (
+                    <tr key={s.id}>
+                      <td className="cell-primary">{s.name}</td>
+                      <td className="cell-secondary">{s.category}</td>
+                      <td className="cell-secondary" style={{ whiteSpace: "normal", minWidth: "240px" }}>
+                        {s.description}
+                      </td>
+                      <td>
+                        <StatusText
+                          label={isActive ? "Active" : "Standby"}
+                          tone={isActive ? "success" : "neutral"}
+                        />
+                      </td>
+                      <td className="align-right">
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${isActive ? "btn-secondary" : "btn-primary"}`}
+                          disabled={isActive}
+                          onClick={() => onSelectStrategy && onSelectStrategy(s.id, s.default_params)}
+                        >
+                          {isActive ? "Selected" : "Activate"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
 
       <div className="grid-equal-2col">
         <Card title="Entry Signal Parameters" subtitle="Moving average crossover confirmed by momentum and trend strength">

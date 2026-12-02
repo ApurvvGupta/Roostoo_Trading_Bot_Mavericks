@@ -18,6 +18,19 @@ async function request(path, options = {}) {
 export const api = {
   getHealth: () => request("/api/health"),
   getStrategy: () => request("/api/strategy"),
+  getStrategies: () => request("/api/strategies"),
+  selectStrategy: (strategyId, params = {}) =>
+    request("/api/strategy/select", {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ strategy_id: strategyId, params }),
+    }),
+  runBacktest: (payload) =>
+    request("/api/backtest/run", {
+      method: "POST",
+      headers: JSON_HEADERS,
+      body: JSON.stringify(payload),
+    }),
   getMarket: (provider) =>
     request(provider ? `/api/market?provider=${encodeURIComponent(provider)}` : "/api/market"),
   getKlines: (symbol, interval = "1m", limit = 40) => {

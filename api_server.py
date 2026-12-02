@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -16,6 +17,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from backtest import BacktestConfig, run_backtest
+from strategies import STRATEGY_REGISTRY, create_strategy, list_strategies
 from trading_bot_v2 import (
     CRYPTO_BY_SYMBOL,
     CRYPTOS,
@@ -25,7 +28,6 @@ from trading_bot_v2 import (
     TRAILING_STOP_ACTIVATION,
     TRAILING_STOP_PERCENTAGE,
     BotConfig,
-    MovingAverageCrossoverStrategy,
     TradingBotV2,
     calculate_rsi,
 )
@@ -41,6 +43,25 @@ class ProviderSwitchRequest(BaseModel):
     provider: str = Field(pattern="^(binance|coingecko|roostoo)$")
 
 
+class StrategySelectRequest(BaseModel):
+    strategy_id: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class BacktestRunRequest(BaseModel):
+    symbol: str = "BTC/USD"
+    strategy_id: str = "ma_rsi_adx"
+    interval: str = Field(default="5m", pattern="^(1m|5m|15m|1h|4h)$")
+    limit: int = Field(default=300, ge=40, le=1000)
+    initial_balance: float = Field(default=100_000.0, gt=0)
+    commission_rate: float = Field(default=0.001, ge=0, le=0.05)
+    slippage_bps: float = Field(default=5.0, ge=0, le=200)
+    train_ratio: float = Field(default=0.7, ge=0.5, le=0.85)
+    optimize: bool = False
+    use_pullback_filter: bool = True
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class BotService:
     """Thread-safe lifecycle and state manager around TradingBotV2."""
 
@@ -53,6 +74,10 @@ class BotService:
         self.auto_interval_sec = self.bot.config.trading_interval
         self.last_cycle_error: str | None = None
         self.last_cycle_at: str | None = None
+        self.active_strategy_id: str = "ma_rsi_adx"
+        self.active_strategy_params: dict[str, Any] = dict(
+            STRATEGY_REGISTRY["ma_rsi_adx"]["default_params"]
+        )
 
     def get_health(self) -> dict[str, Any]:
         with self._lock:
@@ -67,11 +92,14 @@ class BotService:
                 "auto_interval_sec": self.auto_interval_sec,
                 "last_cycle_at": self.last_cycle_at,
                 "last_cycle_error": self.last_cycle_error,
+                "active_strategy_id": self.active_strategy_id,
                 "key_status": self.bot.config.key_status(),
             }
 
     def get_strategy_config(self) -> dict[str, Any]:
         return {
+            "active_strategy_id": self.active_strategy_id,
+            "active_strategy_params": self.active_strategy_params,
             "short_window": 5,
             "long_window": 15,
             "rsi_period": 14,
@@ -86,6 +114,62 @@ class BotService:
             "max_holding_hours": round(MAX_HOLDING_PERIOD / 3600, 1),
             "tracked_pairs": [c["symbol"] for c in CRYPTOS],
         }
+
+    def list_available_strategies(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "active_strategy_id": self.active_strategy_id,
+                "active_strategy_params": self.active_strategy_params,
+                "strategies": list_strategies(),
+            }
+
+    def select_strategy(self, strategy_id: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if strategy_id not in STRATEGY_REGISTRY:
+            raise HTTPException(status_code=404, detail=f"Unknown strategy: {strategy_id}")
+        with self._lock:
+            merged_params = {**STRATEGY_REGISTRY[strategy_id]["default_params"], **(params or {})}
+            for crypto in CRYPTOS:
+                sym = crypto["symbol"]
+                old = self.bot.strategies[sym]
+                new_strat = create_strategy(strategy_id, merged_params)
+                new_strat.prices = list(old.prices[-new_strat.max_len :])
+                new_strat.highs = list(old.highs[-new_strat.max_len :])
+                new_strat.lows = list(old.lows[-new_strat.max_len :])
+                self.bot.strategies[sym] = new_strat
+                self.bot.last_signals[sym] = new_strat.evaluate()
+            self.active_strategy_id = strategy_id
+            self.active_strategy_params = merged_params
+            return self.list_available_strategies()
+
+    def run_historical_backtest(self, req: BacktestRunRequest) -> dict[str, Any]:
+        if req.symbol not in CRYPTO_BY_SYMBOL:
+            raise HTTPException(status_code=404, detail=f"Unknown trading pair: {req.symbol}")
+        if req.strategy_id not in STRATEGY_REGISTRY:
+            raise HTTPException(status_code=404, detail=f"Unknown strategy: {req.strategy_id}")
+        try:
+            candles = self.bot.market_client.get_klines(
+                req.symbol, interval=req.interval, limit=req.limit
+            )
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to fetch historical candles: {exc}") from exc
+
+        cfg = BacktestConfig(
+            symbol=req.symbol,
+            strategy_id=req.strategy_id,
+            interval=req.interval,
+            limit=req.limit,
+            initial_balance=req.initial_balance,
+            commission_rate=req.commission_rate,
+            slippage_bps=req.slippage_bps,
+            train_ratio=req.train_ratio,
+            optimize=req.optimize,
+            use_pullback_filter=req.use_pullback_filter,
+            params=req.params,
+        )
+        try:
+            return run_backtest(candles, cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     def get_market_snapshot(self, provider: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -111,10 +195,7 @@ class BotService:
                     self.bot.latest_quotes[sym] = q
                 sig = self.bot.last_signals.get(sym)
                 if sig is None and q:
-                    strat = MovingAverageCrossoverStrategy()
-                    strat.prices = list(self.bot.strategies[sym].prices)
-                    strat.highs = list(self.bot.strategies[sym].highs)
-                    strat.lows = list(self.bot.strategies[sym].lows)
+                    strat = copy.deepcopy(self.bot.strategies[sym])
                     strat.update_price(float(q["price"]), float(q.get("high", q["price"])), float(q.get("low", q["price"])))
                     sig = strat.evaluate()
                 rows.append(
@@ -290,6 +371,18 @@ def create_app(service: BotService | None = None) -> FastAPI:
     @app.get("/api/strategy")
     def strategy_config() -> dict[str, Any]:
         return bot_service.get_strategy_config()
+
+    @app.get("/api/strategies")
+    def list_all_strategies() -> dict[str, Any]:
+        return bot_service.list_available_strategies()
+
+    @app.post("/api/strategy/select")
+    def select_strategy(body: StrategySelectRequest) -> dict[str, Any]:
+        return bot_service.select_strategy(body.strategy_id, body.params)
+
+    @app.post("/api/backtest/run")
+    def run_backtest_endpoint(body: BacktestRunRequest) -> dict[str, Any]:
+        return bot_service.run_historical_backtest(body)
 
     @app.get("/api/market")
     def market(provider: str | None = Query(default=None, pattern="^(binance|coingecko|roostoo)$")) -> dict[str, Any]:
