@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 import math
 from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
 
 from fastapi.testclient import TestClient
 
 from api_server import BotService, create_app
-from backtest import BacktestConfig, load_candles_from_csv, run_backtest
+from backtest import BacktestConfig, load_candles_from_csv, run_backtest, simulate_strategy
 from strategies import STRATEGY_REGISTRY, create_strategy, list_strategies
 from trading_bot_v2 import BotConfig, TradingBotV2
 
@@ -62,6 +65,32 @@ def test_backtest_no_lookahead_and_benchmark_computed():
     # equity & trades over the first 80 bars of the 120-bar run identically.
     prefix = run_backtest(candles[:80], cfg)
     assert prefix["equity_curve"] == full["equity_curve"][:80]
+
+
+@pytest.mark.parametrize(("last_price", "signal", "max_hold", "reason"), [
+    (100.3, "HOLD", 144, "Trailing stop"),
+    (101 * 0.995, "HOLD", 144, "Trailing stop"),
+    (101.1, "SELL", 144, "Strategy SELL"),
+    (101.1, "HOLD", 2, "Max hold"),
+])
+def test_backtest_exits_after_trailing_stop_arms(last_price, signal, max_hold, reason):
+    closes = [100.0, 101.0, last_price] + [last_price] * 17
+    candles = [
+        {"time": 1700000000000 + i * 300000, "close": p, "high": p, "low": p}
+        for i, p in enumerate(closes)
+    ]
+    strategy = Mock()
+    strategy.evaluate.side_effect = [
+        {"signal": action} for action in ["BUY", "HOLD", signal] + ["HOLD"] * 17
+    ]
+    config = BacktestConfig(slippage_bps=0, max_holding_bars=max_hold)
+    with patch("backtest.create_strategy", return_value=strategy):
+        result = simulate_strategy(candles, config)
+    buy, sale = result["trades"]
+    assert buy["bar_index"] == 0
+    assert sale["bar_index"] == 2
+    assert sale["price"] == pytest.approx(last_price)
+    assert sale["reason"].startswith(reason)
 
 
 def test_walk_forward_train_and_out_of_sample_test():

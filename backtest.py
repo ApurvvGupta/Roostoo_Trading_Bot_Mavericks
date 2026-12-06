@@ -23,6 +23,7 @@ from trading_bot_v2 import (
     BinanceMarketDataClient,
     BotConfig,
     _quantize_step,
+    update_trailing_stop,
 )
 
 BARS_PER_YEAR: dict[str, int] = {
@@ -226,7 +227,9 @@ def simulate_strategy(
             benchmark_entry_price = close
 
         if holdings > 0:
-            raw_pl = (close - entry_price) / entry_price if entry_price > 0 else 0.0
+            trailing_stop = update_trailing_stop(
+                trailing_stop, entry_price, close, config.trailing_activation, config.trailing_distance
+            )
             net_exit = close * (1.0 - comm)
             net_entry = entry_price * (1.0 + comm)
             adj_pl = (net_exit - net_entry) / net_entry if net_entry > 0 else 0.0
@@ -236,11 +239,8 @@ def simulate_strategy(
                 exit_reason = f"Stop loss ({adj_pl * 100:.2f}%)"
             elif adj_pl >= config.profit_threshold:
                 exit_reason = f"Profit target ({adj_pl * 100:.2f}%)"
-            elif raw_pl >= config.trailing_activation:
-                cand_stop = close * (1.0 - config.trailing_distance)
-                trailing_stop = cand_stop if trailing_stop is None else max(trailing_stop, cand_stop)
-                if close < trailing_stop:
-                    exit_reason = f"Trailing stop ({trailing_stop:.4f})"
+            elif trailing_stop is not None and close <= trailing_stop:
+                exit_reason = f"Trailing stop ({trailing_stop:.4f})"
             elif (idx - entry_bar) >= config.max_holding_bars:
                 exit_reason = f"Max hold ({config.max_holding_bars} bars)"
             elif signal == "SELL":
