@@ -58,6 +58,7 @@ class BacktestConfig:
     train_ratio: float = 0.7
     optimize: bool = False
     params: dict[str, Any] = field(default_factory=dict)
+    require_fresh_buy: bool = False
 
 
 def load_candles_from_csv(csv_path: str) -> list[dict[str, Any]]:
@@ -199,6 +200,7 @@ def simulate_strategy(
     entry_bar = -1
     entry_cost_total = 0.0
     trailing_stop: float | None = None
+    waiting_for_buy_reset = False
     recent_closes: list[float] = []
 
     equity_curve: list[dict[str, Any]] = []
@@ -222,6 +224,8 @@ def simulate_strategy(
         # Warmup-only bars prior to evaluation start index (for OOS test window)
         if idx < eval_start_index:
             continue
+        if eval_out.get("ready", True) and signal != "BUY":
+            waiting_for_buy_reset = False
 
         if benchmark_entry_price is None:
             benchmark_entry_price = close
@@ -278,8 +282,9 @@ def simulate_strategy(
                         entry_bar = -1
                         entry_cost_total = 0.0
                         trailing_stop = None
+                        waiting_for_buy_reset = config.require_fresh_buy and signal == "BUY"
 
-        if holdings == 0 and signal == "BUY":
+        if holdings == 0 and signal == "BUY" and not waiting_for_buy_reset:
             pullback_ok = (
                 True
                 if (not config.use_pullback_filter or config.strategy_id != "ma_rsi_adx" or len(recent_closes) <= 1)
@@ -378,6 +383,7 @@ def run_backtest(candles: list[dict[str, Any]], config: BacktestConfig) -> dict[
             "interval": config.interval,
             "candle_count": len(candles),
             "optimized": False,
+            "require_fresh_buy": config.require_fresh_buy,
             "chosen_params": chosen,
             "split_index": None,
             "split_timestamp": None,
@@ -422,6 +428,7 @@ def run_backtest(candles: list[dict[str, Any]], config: BacktestConfig) -> dict[
         "interval": config.interval,
         "candle_count": len(candles),
         "optimized": True,
+        "require_fresh_buy": config.require_fresh_buy,
         "train_ratio": config.train_ratio,
         "chosen_params": best_params,
         "split_index": split_idx,
@@ -442,9 +449,13 @@ def main() -> None:
     parser.add_argument("--interval", default="5m", choices=list(BARS_PER_YEAR.keys()))
     parser.add_argument("--limit", type=int, default=300, help="Number of historical Binance candles")
     parser.add_argument("--capital", type=float, default=100_000.0, help="Starting virtual USD capital")
+    parser.add_argument("--require-fresh-buy", action="store_true", help="After selling into a BUY signal, wait for it to clear before re-entry")
+    parser.add_argument("--max-holding-bars", type=int, default=144, help="Maximum holding time in bars (144 five-minute bars = 12 hours)")
     parser.add_argument("--optimize", action="store_true", help="Enable walk-forward train/test optimization")
     parser.add_argument("--csv", default=None, help="Optional local OHLCV CSV path instead of live Binance klines")
     args = parser.parse_args()
+    if args.max_holding_bars < 1:
+        parser.error("--max-holding-bars must be positive")
 
     if args.csv:
         candles = load_candles_from_csv(args.csv)
@@ -463,6 +474,8 @@ def main() -> None:
         interval=args.interval,
         limit=len(candles),
         initial_balance=args.capital,
+        require_fresh_buy=args.require_fresh_buy,
+        max_holding_bars=args.max_holding_bars,
         optimize=args.optimize,
     )
     report = run_backtest(candles, cfg)

@@ -157,6 +157,7 @@ class BotConfig:
     warmup_interval: str = "1m"
     warmup_limit: int = 30
     request_timeout: int = 10
+    require_fresh_buy: bool = False
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -178,6 +179,7 @@ class BotConfig:
             trade_data_file=os.getenv("TRADE_DATA_FILE", "trade_data.json"),
             warmup_interval=os.getenv("WARMUP_INTERVAL", "1m"),
             warmup_limit=int(os.getenv("WARMUP_LIMIT", "30")),
+            require_fresh_buy=os.getenv("REQUIRE_FRESH_BUY", "false").strip().lower() == "true",
         )
 
     def key_status(self) -> dict[str, bool]:
@@ -768,6 +770,7 @@ class TradingBotV2:
         self.cash: float = float(self.config.initial_balance)
         self.holdings: dict[str, float] = {c["symbol"]: 0.0 for c in CRYPTOS}
         self.trade_log: list[dict[str, Any]] = []
+        self.waiting_for_buy_reset: set[str] = set()
         self.strategies: dict[str, MovingAverageCrossoverStrategy] = {
             c["symbol"]: MovingAverageCrossoverStrategy() for c in CRYPTOS
         }
@@ -838,6 +841,8 @@ class TradingBotV2:
             if sym in self.holdings:
                 self.holdings[sym] = float(val)
         self.trade_log = list(data.get("trade_log", []))
+        if self.config.require_fresh_buy:
+            self.waiting_for_buy_reset = set(data.get("waiting_for_buy_reset", [])) & self.holdings.keys()
         for sym, stop in data.get("trailing_stops", {}).items():
             if self.holdings.get(sym, 0) > 0 and isinstance(stop, (int, float)) and 0 < stop < float("inf"):
                 self.trailing_stops[sym] = float(stop)
@@ -861,6 +866,7 @@ class TradingBotV2:
             "cash": self.cash,
             "holdings": self.holdings,
             "trade_log": self.trade_log,
+            "waiting_for_buy_reset": sorted(self.waiting_for_buy_reset),
             "entry_prices": self.entry_prices,
             "trailing_stops": self.trailing_stops,
             "latest_prices": self.latest_prices,
@@ -875,6 +881,7 @@ class TradingBotV2:
         self.cash = float(self.config.initial_balance)
         self.holdings = {c["symbol"]: 0.0 for c in CRYPTOS}
         self.trade_log = []
+        self.waiting_for_buy_reset.clear()
         self.entry_prices = {c["symbol"]: 0.0 for c in CRYPTOS}
         self.trailing_stops = {c["symbol"]: None for c in CRYPTOS}
         self.equity_curve = []
@@ -1033,16 +1040,26 @@ class TradingBotV2:
         logger.info("Executed SELL %.4f %s at %.4f (%s)", sell_amount, symbol, price, reason)
         return trade_entry
 
-    def execute_trade(self, symbol: str, signal: str, price: float) -> dict[str, Any] | None:
+    def execute_trade(
+        self, symbol: str, signal: str, price: float, *, signal_ready: bool = True
+    ) -> dict[str, Any] | None:
         current_holdings = self.holdings[symbol]
         entry_price = self.entry_prices[symbol]
+        if signal_ready and signal != "BUY":
+            self.waiting_for_buy_reset.discard(symbol)
 
         if current_holdings > 0:
             exit_reason = self._check_exit_conditions(symbol, price, entry_price)
             if exit_reason:
-                return self._execute_smart_exit(symbol, price, exit_reason)
+                trade = self._execute_smart_exit(symbol, price, exit_reason)
+                if trade and self.holdings[symbol] == 0 and self.config.require_fresh_buy and signal == "BUY":
+                    self.waiting_for_buy_reset.add(symbol)
+                return trade
             if signal == "SELL":
                 return self._execute_smart_exit(symbol, price, "Strategy SELL crossover signal")
+
+        if symbol in self.waiting_for_buy_reset:
+            return None
 
         weight = CRYPTO_BY_SYMBOL[symbol]["weight"]
         step_size = STEP_SIZES.get(symbol, 0.01)
@@ -1089,7 +1106,7 @@ class TradingBotV2:
             if len(self.historical_prices[symbol]) > 100:
                 self.historical_prices[symbol].pop(0)
 
-            trade = self.execute_trade(symbol, eval_info["signal"], price)
+            trade = self.execute_trade(symbol, eval_info["signal"], price, signal_ready=eval_info["ready"])
             if trade:
                 executed_trades.append(trade)
 
