@@ -59,6 +59,7 @@ class BacktestRunRequest(BaseModel):
     train_ratio: float = Field(default=0.7, ge=0.5, le=0.85)
     optimize: bool = False
     use_pullback_filter: bool = True
+    require_fresh_buy: bool | None = None
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -100,6 +101,7 @@ class BotService:
         return {
             "active_strategy_id": self.active_strategy_id,
             "active_strategy_params": self.active_strategy_params,
+            "require_fresh_buy": self.bot.config.require_fresh_buy,
             "short_window": 5,
             "long_window": 15,
             "rsi_period": 14,
@@ -164,6 +166,7 @@ class BotService:
             train_ratio=req.train_ratio,
             optimize=req.optimize,
             use_pullback_filter=req.use_pullback_filter,
+            require_fresh_buy=self.bot.config.require_fresh_buy if req.require_fresh_buy is None else req.require_fresh_buy,
             params=req.params,
         )
         try:

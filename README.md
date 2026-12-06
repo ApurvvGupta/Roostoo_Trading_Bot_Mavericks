@@ -90,6 +90,26 @@ During the competition, we observed our bot's performance and to enhace the bot'
 
 ---
 
+## Fresh BUY experiment
+
+After a completed sale during an active BUY signal, the optional re-entry rule waits for a ready HOLD or SELL on that pair before permitting another purchase. Other pairs continue independently. The bot saves this state across restarts. Enable the rule for paper testing with `REQUIRE_FRESH_BUY=true` in the environment. The default is off. Backtest API requests can override the bot setting with the Boolean field `require_fresh_buy`.
+
+To replay four-hour mean reversion with the rule and a 12-hour holding limit, run:
+
+```bash
+python backtest.py --symbol BTC/USD --strategy mean_reversion --interval 4h --limit 500 --max-holding-bars 3 --require-fresh-buy
+```
+
+Omit `--require-fresh-buy` for the paired baseline. The interval applies to historical replay. The running bot evaluates polling updates after warmup, so its signals can differ from the four-hour replay.
+
+To compare all four strategies over a fixed historical sample, download consecutive five-minute Binance monthly spot archives and run the study from the repository root:
+
+```bash
+python -m research.reentry_study --pair BTC/USD BTCUSDT-5m-2025-01.zip BTCUSDT-5m-2025-02.zip BTCUSDT-5m-2025-03.zip
+```
+
+The study compares the rule on and off at four intervals, holds the time limit at 12 hours, and uses 0.10% commission and 0.05% slippage per fill. It ranks configurations by final equity from $100,000 and requires at least ten closed trades and positive net return. If none qualify it selects cash. Freeze the selection before evaluating another period. [Binance spot archives](https://data.binance.vision/?prefix=data/spot/monthly/klines/)
+
 ## 📈 Performance Metrics
 - Real-time equity tracking
 - Sharpe Ratio based on daily returns

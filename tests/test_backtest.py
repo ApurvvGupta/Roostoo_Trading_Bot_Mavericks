@@ -93,6 +93,20 @@ def test_backtest_exits_after_trailing_stop_arms(last_price, signal, max_hold, r
     assert sale["reason"].startswith(reason)
 
 
+@pytest.mark.parametrize(("fresh", "buy_bars"), [(False, [0, 1]), (True, [0, 4])])
+def test_reentry_after_sale_on_persistent_buy(fresh, buy_bars):
+    prices = [100, 103] + [103] * 18
+    candles = [{"time": 1700000000000 + i * 300000, "close": p, "high": p, "low": p}
+               for i, p in enumerate(prices)]
+    signals = ["BUY", "BUY", "BUY", "HOLD", "BUY"] + ["HOLD"] * 15
+    strategy = Mock()
+    strategy.evaluate.side_effect = [{"signal": signal} for signal in signals]
+    config = BacktestConfig(require_fresh_buy=fresh, use_pullback_filter=False, slippage_bps=0)
+    with patch("backtest.create_strategy", return_value=strategy):
+        result = simulate_strategy(candles, config)
+    assert [t["bar_index"] for t in result["trades"] if t["action"] == "BUY"] == buy_bars
+
+
 def test_walk_forward_train_and_out_of_sample_test():
     candles = _synthetic_wave_candles(180)
     cfg = BacktestConfig(
@@ -159,6 +173,7 @@ def test_backtest_and_strategy_api_endpoints(tmp_path: Path):
             "strategy_id": "hackathon_scalper",
             "interval": "5m",
             "limit": 160,
+            "require_fresh_buy": True,
             "initial_balance": 100000,
             "optimize": True,
         },
@@ -166,6 +181,7 @@ def test_backtest_and_strategy_api_endpoints(tmp_path: Path):
     assert res_bt.status_code == 200
     body = res_bt.json()
     assert body["optimized"] is True
+    assert body["require_fresh_buy"] is True
     assert body["test_metrics"] is not None
     assert len(body["equity_curve"]) == 160
 

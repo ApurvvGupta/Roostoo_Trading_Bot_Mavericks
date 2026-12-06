@@ -194,6 +194,21 @@ def test_armed_trailing_stop_survives_restart_and_exits_on_reversal(tmp_path: Pa
     assert restarted.trailing_stops[symbol] is None
 
 
+def test_fresh_buy_after_exit_is_per_symbol_and_survives_restart(tmp_path):
+    cfg = BotConfig(require_fresh_buy=True, trade_data_file=str(tmp_path / "state.json"))
+    bot = TradingBotV2(cfg)
+    symbol = "BTC/USD"
+    assert bot.execute_trade(symbol, "BUY", 100)["action"] == "BUY"
+    assert bot.execute_trade(symbol, "BUY", 103)["action"] == "SELL"
+    bot.save_trade_data()
+    bot = TradingBotV2(cfg)
+    assert bot.execute_trade("ETH/USD", "BUY", 100)["action"] == "BUY"
+    bot.execute_trade(symbol, "HOLD", 101, signal_ready=False)
+    assert bot.execute_trade(symbol, "BUY", 101) is None
+    bot.execute_trade(symbol, "HOLD", 101)
+    assert bot.execute_trade(symbol, "BUY", 101)["action"] == "BUY"
+
+
 def test_provider_clients_inject_api_keys_when_configured():
     class DummyResp:
         def __init__(self, data):
