@@ -172,6 +172,28 @@ def test_bot_executes_buy_and_profit_exit(tmp_path: Path):
     assert bot.holdings["BTC/USD"] == 0.0
 
 
+def test_armed_trailing_stop_survives_restart_and_exits_on_reversal(tmp_path: Path):
+    cfg = BotConfig(trade_data_file=str(tmp_path / "state.json"), initial_balance=10000)
+    bot = TradingBotV2(config=cfg)
+    symbol = "BTC/USD"
+    assert bot.execute_trade(symbol, "BUY", 100)["action"] == "BUY"
+    for price in (100.5, 101.0, 101.1, 100.9):
+        bot.latest_prices[symbol] = price
+        assert bot.execute_trade(symbol, "HOLD", price) is None
+        if price == 100.5:
+            assert bot.trailing_stops[symbol] is None
+    assert bot.trailing_stops[symbol] == pytest.approx(101.1 * 0.995)
+    bot.save_trade_data()
+
+    restarted = TradingBotV2(config=cfg)
+    assert restarted.trailing_stops[symbol] == bot.trailing_stops[symbol]
+    restarted.latest_prices[symbol] = 100.3
+    sale = restarted.execute_trade(symbol, "HOLD", 100.3)
+    assert sale["exit_reason"].startswith("Trailing stop")
+    assert restarted.holdings[symbol] == 0
+    assert restarted.trailing_stops[symbol] is None
+
+
 def test_provider_clients_inject_api_keys_when_configured():
     class DummyResp:
         def __init__(self, data):

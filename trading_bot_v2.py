@@ -712,6 +712,16 @@ class RiskManager:
         return float(np.mean(excess_returns) / std_return)
 
 
+def update_trailing_stop(
+    previous_stop: float | None, entry: float, price: float, activation: float, distance: float
+) -> float | None:
+    """Arm on a qualifying gain and keep the highest stop until the position closes."""
+    if entry <= 0 or price < entry * (1.0 + activation):
+        return previous_stop
+    candidate = price * (1.0 - distance)
+    return candidate if previous_stop is None else max(previous_stop, candidate)
+
+
 def _quantize_step(amount: float, step_size: float) -> float:
     """Floor an order amount to an exact exchange step size without float drift."""
     if amount <= 0 or step_size <= 0:
@@ -828,6 +838,9 @@ class TradingBotV2:
             if sym in self.holdings:
                 self.holdings[sym] = float(val)
         self.trade_log = list(data.get("trade_log", []))
+        for sym, stop in data.get("trailing_stops", {}).items():
+            if self.holdings.get(sym, 0) > 0 and isinstance(stop, (int, float)) and 0 < stop < float("inf"):
+                self.trailing_stops[sym] = float(stop)
         for sym, val in data.get("entry_prices", {}).items():
             if sym in self.entry_prices:
                 self.entry_prices[sym] = float(val)
@@ -849,6 +862,7 @@ class TradingBotV2:
             "holdings": self.holdings,
             "trade_log": self.trade_log,
             "entry_prices": self.entry_prices,
+            "trailing_stops": self.trailing_stops,
             "latest_prices": self.latest_prices,
             "historical_prices": self.historical_prices,
             "equity_curve": self.equity_curve[-500:],
@@ -928,7 +942,6 @@ class TradingBotV2:
         return abs(current_allocation - target_allocation) > 0.05
 
     def _check_exit_conditions(self, symbol: str, current_price: float, entry_price: float) -> str | None:
-        raw_pl = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
         adjusted_pl = self._calculate_adjusted_pl(entry_price, current_price)
 
         if adjusted_pl <= STOP_LOSS_THRESHOLD:
@@ -936,14 +949,12 @@ class TradingBotV2:
         if adjusted_pl >= PROFIT_THRESHOLD:
             return f"Profit target reached ({adjusted_pl:.2%} >= {PROFIT_THRESHOLD:.2%})"
 
-        if raw_pl >= TRAILING_STOP_ACTIVATION:
-            new_stop = current_price * (1.0 - TRAILING_STOP_PERCENTAGE)
-            if self.trailing_stops[symbol] is None:
-                self.trailing_stops[symbol] = new_stop
-            else:
-                self.trailing_stops[symbol] = max(self.trailing_stops[symbol], new_stop)
-            if current_price < self.trailing_stops[symbol]:
-                return f"Trailing stop triggered at {self.trailing_stops[symbol]:.4f}"
+        stop = update_trailing_stop(
+            self.trailing_stops[symbol], entry_price, current_price, TRAILING_STOP_ACTIVATION, TRAILING_STOP_PERCENTAGE
+        )
+        self.trailing_stops[symbol] = stop
+        if stop is not None and current_price <= stop:
+            return f"Trailing stop triggered at {stop:.4f}"
 
         if self._position_age(symbol) > MAX_HOLDING_PERIOD:
             return f"Max holding period exceeded ({MAX_HOLDING_PERIOD / 3600:.1f}h)"
